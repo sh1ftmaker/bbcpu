@@ -232,6 +232,17 @@ static uint64_t run_call(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *ar
     return cpu->r[RAX];
 }
 
+/* The guest stack of calls on a thread without one of its own (bbcpu_call_on_stack): its top. */
+static uint64_t thread_stack(BbCpu *cpu) {
+    static _Thread_local uint8_t *stack;
+    if (!stack) {
+        stack = runtime_low_map(GUEST_STACK, PROT_READ | PROT_WRITE);
+        if (!stack) abort();
+    }
+    cpu->stack_top = (uint64_t)(uintptr_t)(stack + GUEST_STACK);
+    return (uint64_t)(uintptr_t)(stack + GUEST_STACK - 64);
+}
+
 /* Nested calls (a guest -> host call calling back into the guest) keep the outer state. */
 uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     BbCpu *cpu = current_cpu();
@@ -242,13 +253,7 @@ uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     BbCpu saved;
     uint64_t rsp;
     if (cpu->depth == 0) {
-        static _Thread_local uint8_t *stack;
-        if (!stack) {
-            stack = runtime_low_map(GUEST_STACK, PROT_READ | PROT_WRITE);
-            if (!stack) abort();
-        }
-        rsp = (uint64_t)(uintptr_t)(stack + GUEST_STACK - 64);
-        cpu->stack_top = (uint64_t)(uintptr_t)(stack + GUEST_STACK);
+        rsp = thread_stack(cpu);
     } else {
         saved = *cpu;
         rsp = cpu->r[RSP] - RED_ZONE - 64;
@@ -296,6 +301,69 @@ void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][1
     out_gpr[1] = cpu->r[RDX];
     memcpy(out_xmm[0], cpu->v[0].b, 16);
     memcpy(out_xmm[1], cpu->v[1].b, 16);
+}
+
+/* A host function: the bridge guest code reaches it through, from the call's arguments. */
+static void call_host_sysv(uintptr_t fn, BbCall *call) {
+    BbHostArgs a;
+    memset(&a, 0, sizeof(a));
+    const int slots = (int)(sizeof(a.stack) / sizeof(a.stack[0]));
+    if (call->stack_count > slots) {
+        fputs("bbcpu: more than 16 stack arguments to a host function\n", stderr);
+        abort();
+    }
+    memcpy(a.gpr, call->gpr, sizeof(call->gpr));
+    for (int i = 0; i < call->stack_count; ++i) a.stack[i] = call->stack[i];
+    a.gpr[6] = a.stack[0];
+    a.gpr[7] = a.stack[1];
+    for (int i = 0; i < 8; ++i) memcpy(a.xmm[i].b, call->xmm[i], 16);
+    bbcpu_hostcall((const void *)fn, &a);
+    call->rax = a.rax;
+    call->rdx = a.rdx;
+    memcpy(call->xmm0, a.xmm0.b, 16);
+    memcpy(call->xmm1, a.xmm1.b, 16);
+}
+
+void bbcpu_call_sysv(uintptr_t fn, BbCall *call) {
+    if (!bbcpu_is_guest_code(fn)) {
+        call_host_sysv(fn, call);
+        return;
+    }
+    BbCpu *cpu = current_cpu();
+    /* Inside a host import or a trap handler the guest's state is all in the BbCpu: kept whole
+     * (registers, flags, the full ymm registers, x87, the translator's flag state), and the call's
+     * frame goes below the interrupted code's red zone. */
+    BbCpu saved;
+    const int nested = cpu->depth != 0;
+    uint64_t rsp;
+    if (nested) {
+        saved = *cpu;
+        rsp = cpu->r[RSP] - RED_ZONE - 64;
+        cpu->flags &= ~(uint64_t)F_DF; /* clear at every call (System V) */
+    } else {
+        rsp = thread_stack(cpu);
+    }
+    /* The stack arguments sit right above the return address run_call pushes at 16n - 8. */
+    rsp = (rsp - 8 * (uint64_t)call->stack_count) & ~UINT64_C(15);
+    for (int i = 0; i < call->stack_count; ++i) bb_store(rsp + 8 * (uint64_t)i, 8, call->stack[i]);
+    for (int i = 0; i < 8; ++i) memcpy(cpu->v[i].b, call->xmm[i], 16);
+    cpu->r[RAX] = (uint64_t)call->vectors;
+    ++cpu->depth;
+    run_call(cpu, fn, 6, call->gpr, rsp);
+    --cpu->depth;
+    call->rax = cpu->r[RAX];
+    call->rdx = cpu->r[RDX];
+    memcpy(call->xmm0, cpu->v[0].b, 16);
+    memcpy(call->xmm1, cpu->v[1].b, 16);
+    if (nested) {
+        const uint64_t instructions = cpu->instructions;
+        const uint32_t recomp_pending = cpu->recomp_pending;
+        const uint32_t mxcsr = cpu->mxcsr;
+        *cpu = saved;
+        cpu->instructions = instructions;
+        cpu->recomp_pending = recomp_pending;
+        if (mxcsr != saved.mxcsr) bbcpu_apply_host_fp(saved.mxcsr);
+    }
 }
 
 uint64_t bbcpu_call_on_stack(uintptr_t fn, int count, const uint64_t *args, void *stack, size_t size) {

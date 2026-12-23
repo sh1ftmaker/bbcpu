@@ -11,7 +11,7 @@ enum { BUCKETS = 1 << 20, MAX_BLOCK = 64, MAX_RANGES = 16 };
 static BbBlock *buckets[BUCKETS];
 static pthread_mutex_t insert_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint64_t start, end; } ranges[MAX_RANGES];
-static int range_count;
+static int range_count; /* published after its range (a hook's stubs may come while threads run) */
 static ZydisDecoder decoder;
 static uint64_t decoded_blocks, decoded_insns;
 
@@ -20,10 +20,10 @@ void bbcpu_add_guest_code(uintptr_t start, size_t size) {
         fputs("bbcpu: too many guest code ranges\n", stderr);
         abort();
     }
+    if (!range_count) ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     ranges[range_count].start = start;
     ranges[range_count].end = start + size;
-    ++range_count;
-    if (range_count == 1) ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    __atomic_store_n(&range_count, range_count + 1, __ATOMIC_RELEASE);
 }
 
 int bbcpu_is_guest(uintptr_t address) { return bbcpu_is_guest_code(address); }
@@ -38,29 +38,66 @@ static void unlink_overlapping(uint32_t h, uint64_t address, uint64_t size) {
         BbBlock *b = *link;
         uint64_t end = b->start;
         for (uint32_t i = 0; i < b->count; ++i) end += b->insn[i].length;
-        if (b->start < address + size && address < end) __atomic_store_n(link, b->next, __ATOMIC_RELEASE);
-        else link = &b->next;
+        if (b->start < address + size && address < end) {
+            __atomic_store_n(link, b->next, __ATOMIC_RELEASE);
+            bbcpu_jit_drop(b);
+        } else {
+            link = &b->next;
+        }
     }
+}
+
+void bbcpu_forget_block(BbBlock *block) {
+    for (BbBlock **link = &buckets[hash(block->start)]; *link; link = &(*link)->next)
+        if (*link == block) {
+            __atomic_store_n(link, block->next, __ATOMIC_RELEASE);
+            bbcpu_jit_drop(block);
+            return;
+        }
 }
 
 /* A block holds at most MAX_BLOCK instructions of at most 15 bytes, so a block overlapping the
  * range starts at most MAX_BLOCK * 15 - 1 bytes before it: only those start addresses' buckets
  * are looked at, not the whole table. */
-void bbcpu_invalidate(uintptr_t address, size_t size) {
+void bbcpu_forget_range(uint64_t address, uint64_t size) {
     const uint64_t reach = MAX_BLOCK * 15 - 1;
     const uint64_t first = address > reach ? address - reach : 0;
     const uint64_t last = address + size; /* exclusive */
-    pthread_mutex_lock(&insert_lock);
     if (last - first >= BUCKETS) {
         for (uint32_t h = 0; h < BUCKETS; ++h) unlink_overlapping(h, address, size);
     } else {
         for (uint64_t start = first; start < last; ++start) unlink_overlapping(hash(start), address, size);
     }
+}
+
+/* Counts code writes, odd while one is going on: a block decoded across one is decoded again
+ * (bbcpu_block), so no block holds a half-written instruction. */
+static uint64_t code_writes;
+
+/* The translator's lock first: translating a block decodes others (insert_lock). */
+void bbcpu_code_write_begin(void) {
+    bbcpu_jit_hold();
+    pthread_mutex_lock(&insert_lock);
+    __atomic_store_n(&code_writes, code_writes + 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+void bbcpu_code_write_end(uintptr_t address, size_t size) {
+    bbcpu_forget_range(address, size);
+    bbcpu_recomp_drop(address, size);
+    __atomic_store_n(&code_writes, code_writes + 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&insert_lock);
+    bbcpu_jit_release();
+}
+
+void bbcpu_invalidate(uintptr_t address, size_t size) {
+    bbcpu_code_write_begin();
+    bbcpu_code_write_end(address, size);
 }
 
 int bbcpu_is_guest_code(uint64_t address) {
-    for (int i = 0; i < range_count; ++i)
+    const int count = __atomic_load_n(&range_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < count; ++i)
         if (address >= ranges[i].start && address < ranges[i].end) return 1;
     return 0;
 }
@@ -187,6 +224,7 @@ static BbBlock *decode_block(uint64_t rip) {
     block->start = rip;
     block->jit_code = NULL;
     block->jit_failed = 0;
+    block->dropped = 0;
     block->count = count;
     block->next = NULL;
     memcpy(block->insn, insns, count * sizeof(BbInsn));
@@ -202,10 +240,22 @@ static uint32_t hash(uint64_t rip) { return (uint32_t)((rip * 0x9E3779B97F4A7C15
 
 const BbBlock *bbcpu_block(uint64_t rip) {
     const uint32_t h = hash(rip);
-    for (BbBlock *b = __atomic_load_n(&buckets[h], __ATOMIC_ACQUIRE); b; b = b->next)
+again:
+    for (BbBlock *b = __atomic_load_n(&buckets[h], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
         if (b->start == rip) return b;
+    const uint64_t writes = __atomic_load_n(&code_writes, __ATOMIC_ACQUIRE);
+    if (writes & 1) { /* the code is being written: until it is done */
+        pthread_mutex_lock(&insert_lock);
+        pthread_mutex_unlock(&insert_lock);
+        goto again;
+    }
     BbBlock *block = decode_block(rip);
     pthread_mutex_lock(&insert_lock);
+    if (code_writes != writes) {
+        pthread_mutex_unlock(&insert_lock);
+        free(block);
+        goto again;
+    }
     for (BbBlock *b = buckets[h]; b; b = b->next)
         if (b->start == rip) {
             pthread_mutex_unlock(&insert_lock);

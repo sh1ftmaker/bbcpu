@@ -30,7 +30,7 @@ static uint64_t slot_of(uint64_t address) { return (address * 0x9e3779b97f4a7c15
 RcFn bbcpu_recomp_at(uint64_t address) {
     if (!table) return NULL;
     for (uint64_t i = slot_of(address);; i = (i + 1) & table_mask) {
-        if (table[i].address == address) return table[i].fn;
+        if (table[i].address == address) return __atomic_load_n(&table[i].fn, __ATOMIC_RELAXED); /* NULL: dropped */
         if (!table[i].address) return NULL;
     }
 }
@@ -87,7 +87,7 @@ uint64_t bbcpu_recomp_hash(uint64_t start, uint64_t size) { return hash_more(0xc
  * wrapper of its own runs the trap handlers, as the int3 would, then the recompiled function (or
  * returns at once when a handler sent the guest back to the caller). Without it a hooked function
  * ran in the translator, as did everything it called that a translated caller reaches. */
-#define HOOKED_MAX 64
+#define HOOKED_MAX 256
 typedef struct { uint64_t entry, trap; RcFn fn; } Hooked;
 static Hooked hooked[HOOKED_MAX];
 static int hooked_count;
@@ -109,12 +109,16 @@ static void run_hooked(BbCpu *cpu, int i) {
     cpu->rip = h->entry;
     h->fn(cpu);
 }
-#define HOOKED(a, b) static void hooked_##a##b(BbCpu *c) { run_hooked(c, (a) * 8 + (b)); }
-#define HOOKED8(a) HOOKED(a, 0) HOOKED(a, 1) HOOKED(a, 2) HOOKED(a, 3) HOOKED(a, 4) HOOKED(a, 5) HOOKED(a, 6) HOOKED(a, 7)
-HOOKED8(0) HOOKED8(1) HOOKED8(2) HOOKED8(3) HOOKED8(4) HOOKED8(5) HOOKED8(6) HOOKED8(7)
-#define HOOKED_NAMES(a) hooked_##a##0, hooked_##a##1, hooked_##a##2, hooked_##a##3, hooked_##a##4, hooked_##a##5, hooked_##a##6, hooked_##a##7
-static const RcFn hooked_fns[HOOKED_MAX] = {HOOKED_NAMES(0), HOOKED_NAMES(1), HOOKED_NAMES(2), HOOKED_NAMES(3),
-                                            HOOKED_NAMES(4), HOOKED_NAMES(5), HOOKED_NAMES(6), HOOKED_NAMES(7)};
+#define HOOKED(a, b, c) static void hooked_##a##b##c(BbCpu *cpu) { run_hooked(cpu, (a) * 64 + (b) * 8 + (c)); }
+#define EIGHT(m, ...) m(__VA_ARGS__, 0) m(__VA_ARGS__, 1) m(__VA_ARGS__, 2) m(__VA_ARGS__, 3) \
+                      m(__VA_ARGS__, 4) m(__VA_ARGS__, 5) m(__VA_ARGS__, 6) m(__VA_ARGS__, 7)
+#define HOOKED8(a, b) HOOKED(a, b, 0) HOOKED(a, b, 1) HOOKED(a, b, 2) HOOKED(a, b, 3) \
+                      HOOKED(a, b, 4) HOOKED(a, b, 5) HOOKED(a, b, 6) HOOKED(a, b, 7)
+EIGHT(HOOKED8, 0) EIGHT(HOOKED8, 1) EIGHT(HOOKED8, 2) EIGHT(HOOKED8, 3)
+#define HOOKED_NAME(a, b) hooked_##a##b##0, hooked_##a##b##1, hooked_##a##b##2, hooked_##a##b##3, \
+                          hooked_##a##b##4, hooked_##a##b##5, hooked_##a##b##6, hooked_##a##b##7,
+static const RcFn hooked_fns[HOOKED_MAX] = {EIGHT(HOOKED_NAME, 0) EIGHT(HOOKED_NAME, 1)
+                                            EIGHT(HOOKED_NAME, 2) EIGHT(HOOKED_NAME, 3)};
 
 /* The wrapper for a function at `entry` whose code differs from the generated one only by such a
  * hook, or NULL. Every byte of the shape is checked. */
@@ -484,7 +488,7 @@ static size_t recomp_used;
 
 /* Code the runtime rewrites while the game runs (live switches): the functions that hold it stay
  * with the translator, whose blocks bbcpu_invalidate drops. */
-enum { MAX_EXCLUDED = 64 };
+enum { MAX_EXCLUDED = 256 };
 static struct { uint64_t start, end; } excluded[MAX_EXCLUDED];
 static int excluded_count;
 void bbcpu_recomp_exclude(uint64_t address, size_t size) {
@@ -504,6 +508,28 @@ static int is_excluded(uint64_t start, uint64_t size) {
 
 size_t bbcpu_recomp_functions(void) {
     return recomp_used;
+}
+
+/* The library's functions, for code rewritten once they run (bbcpu_invalidate): the ones holding
+ * it are the translator's from then on, whoever calls them: the library's own direct calls (an
+ * empty slot goes through RcApi.call), the table, and translated blocks that call them directly.
+ * A thread inside one finishes that call with the old code. */
+static const RcFunction *library_functions;
+static size_t library_count;
+void bbcpu_recomp_drop(uint64_t address, uint64_t size) {
+    for (size_t i = 0; i < library_count; ++i) {
+        const RcFunction *f = &library_functions[i];
+        const uint64_t start = recomp_image_base + f->offset;
+        if (address >= start + f->size || start >= address + size || !bbcpu_recomp_at(start)) continue;
+        if (f->direct) __atomic_store_n(f->direct, NULL, __ATOMIC_RELEASE);
+        uint64_t slot = slot_of(start);
+        while (table[slot].address != start) slot = (slot + 1) & table_mask;
+        __atomic_store_n(&table[slot].fn, NULL, __ATOMIC_RELEASE);
+        /* Its entry's block says the dispatcher runs it. */
+        bbcpu_forget_range(start, 1);
+        for (BbBlock *caller; (caller = bbcpu_jit_caller(start)) != NULL;) bbcpu_forget_block(caller);
+        printf("Recompiled: the function at %#llx was rewritten; the translator runs it\n", (unsigned long long)f->offset);
+    }
 }
 
 void bbcpu_recomp_load(uint64_t image_base) {
@@ -548,6 +574,8 @@ void bbcpu_recomp_load(uint64_t image_base) {
         ++used;
     }
     recomp_used = used;
+    library_functions = functions;
+    library_count = count;
     printf("Recompiled: %zu of %zu game functions replaced (%d with a hook at the entry), %zu changed by "
            "patches, %zu rewritten live (%s)\n", used, count, hooked_count, changed, kept, path);
     pthread_t thread;

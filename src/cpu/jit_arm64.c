@@ -323,6 +323,7 @@ typedef struct {
     int slow_count;
     InstructionRange *fault_map;
     size_t fault_count;
+    uint64_t recomp_callee; /* the recompiled function its last instruction calls, or 0 */
 } Tx;
 
 /* A direct exit: a branch the dispatcher patches to the target's code once it has it
@@ -2353,6 +2354,7 @@ static int translate_insn(Tx *t, const BbInsn *in, int flags_live, int *handled)
                 a64_mov_imm(a, TA, callee);
                 a64_mov_imm(a, TB, (uint64_t)(uintptr_t)fn);
                 a64_bl(a, (int32_t)(recomp_stub - a64_here(a)));
+                t->recomp_callee = callee;
                 exit_to(t, next);
                 return 1;
             }
@@ -2501,8 +2503,62 @@ static void map_block(const uint32_t *start, const uint32_t *end, uint64_t guest
     if (++pending >= 256) { fflush(out); pending = 0; }
 }
 
+/* Blocks that call a recompiled function directly (jit_recomp's stub, the function embedded): they
+ * go when it does (bbcpu_recomp_drop). Few: most callers are recompiled themselves. */
+typedef struct { uint64_t callee; BbBlock *block; } RecompCaller;
+static RecompCaller *recomp_callers;
+static size_t recomp_caller_count, recomp_caller_capacity;
+static void note_recomp_caller(uint64_t callee, const BbBlock *block) {
+    if (recomp_caller_count == recomp_caller_capacity) {
+        recomp_caller_capacity = recomp_caller_capacity ? 2 * recomp_caller_capacity : 1024;
+        recomp_callers = realloc(recomp_callers, recomp_caller_capacity * sizeof(*recomp_callers));
+        if (!recomp_callers) abort();
+    }
+    recomp_callers[recomp_caller_count++] = (RecompCaller){callee, (BbBlock *)(uintptr_t)block};
+}
+BbBlock *bbcpu_jit_caller(uint64_t callee) {
+    for (size_t i = 0; i < recomp_caller_count; ++i)
+        if (recomp_callers[i].callee == callee) {
+            BbBlock *block = recomp_callers[i].block;
+            recomp_callers[i] = recomp_callers[--recomp_caller_count];
+            return block;
+        }
+    return NULL;
+}
+
+void bbcpu_jit_hold(void) { pthread_mutex_lock(&jit_lock); }
+void bbcpu_jit_release(void) { pthread_mutex_unlock(&jit_lock); }
+
+/* A block whose code was rewritten. Its translation stays (a thread may be inside) but its first
+ * instruction becomes a branch to an exit of its own: chained branches and the threads' branch
+ * caches still lead to it, and from there to the dispatcher, which chains the exit to the new
+ * translation once there is one. */
+void bbcpu_jit_drop(BbBlock *block) {
+    block->dropped = 1;
+    if (!block->jit_code) return;
+    uint32_t *const entry = block->jit_code;
+    pthread_jit_write_protect_np(0);
+    Tx t = {.a = {code_next, code_next, code_end}, .block = block, .rip = block->start};
+    uint32_t *const exit = code_next;
+    exit_to(&t, block->start);
+    if (t.a.at > t.a.end) {
+        fputs("STOP: bbcpu JIT: code buffer full\n", stderr);
+        abort();
+    }
+    code_next = t.a.at;
+    sys_icache_invalidate(exit, (size_t)(code_next - exit) * 4);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(entry, 0x14000000u | ((uint32_t)(exit - entry) & 0x3ffffff), __ATOMIC_RELEASE);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(entry, 4);
+}
+
 static void *translate(BbBlock *block) {
     pthread_mutex_lock(&jit_lock);
+    if (block->dropped) { /* its code was rewritten since the caller looked it up */
+        pthread_mutex_unlock(&jit_lock);
+        return NULL;
+    }
     if (block->jit_code || block->jit_failed) {
         void *code = block->jit_code;
         pthread_mutex_unlock(&jit_lock);
@@ -2580,6 +2636,7 @@ static void *translate(BbBlock *block) {
         sys_icache_invalidate(start, (size_t)(code_next - start) * 4);
         code = start;
         ++translated_blocks;
+        if (t.recomp_callee) note_recomp_caller(t.recomp_callee, block);
         if (t.fault_map) {
             InstructionRange *compact = realloc(t.fault_map, t.fault_count * sizeof(*compact));
             if (compact) t.fault_map = compact;
@@ -2660,7 +2717,10 @@ int bbcpu_jit_run(BbCpu *cpu, uint64_t stop) {
         }
         BbBlock *block = (BbBlock *)bbcpu_block(cpu->rip);
         void *code = __atomic_load_n(&block->jit_code, __ATOMIC_ACQUIRE);
-        if (!code && !block->jit_failed) code = translate(block);
+        if (!code && !block->jit_failed) {
+            code = translate(block);
+            if (!code && !block->jit_failed) continue; /* rewritten meanwhile: the new block */
+        }
         if (code) {
             if (cpu->jit_link && !deny_chain) link_exit((uint32_t *)(uintptr_t)cpu->jit_link, code);
             *cache_entry(cpu, cpu->rip) = (struct BbJitCacheEntry){cpu->rip, code};
@@ -2809,6 +2869,10 @@ int bbcpu_jit_run(BbCpu *cpu, uint64_t stop) {
     (void)stop;
     return 0;
 }
+void bbcpu_jit_hold(void) {}
+void bbcpu_jit_drop(BbBlock *block) { block->dropped = 1; }
+void bbcpu_jit_release(void) {}
+BbBlock *bbcpu_jit_caller(uint64_t callee) { (void)callee; return NULL; }
 void bbcpu_jit_stats(uint64_t *blocks, uint64_t *fallbacks) {
     *blocks = 0;
     *fallbacks = 0;

@@ -105,6 +105,7 @@ typedef struct BbBlock {
     uint64_t start;
     void *jit_code;        /* arm64 translation (jit_arm64.c), or null */
     uint8_t jit_failed;    /* its first instruction is interpreted */
+    uint8_t dropped;       /* its code was rewritten: never translated or entered anew */
     uint32_t count;
     struct BbBlock *next;  /* hash chain */
     BbInsn insn[];
@@ -139,6 +140,20 @@ uint64_t bbcpu_step(BbCpu *cpu, const BbInsn *in);
 /* A host function reached at cpu->rip with its return address on the guest stack (interp.c). */
 void bbcpu_call_host_at_rip(BbCpu *cpu);
 BbBlock *bbcpu_block_uncached(uint64_t rip); /* decode.c: the caller frees it */
+/* A code write (decode.c): the translator stands still, then forgets a block that left the cache
+ * (its translated code sends whoever reaches it, by a chained branch or a branch cache, to the
+ * dispatcher). bbcpu_jit_drop only between hold and release. */
+void bbcpu_jit_hold(void);
+void bbcpu_jit_drop(BbBlock *block);
+void bbcpu_jit_release(void);
+/* The blocks translated with a direct call of the recompiled function at `callee`, one at a time
+ * (NULL: no more); between hold and release. */
+BbBlock *bbcpu_jit_caller(uint64_t callee);
+/* Recompiled functions holding [address, address + size) go back to the translator (recomp.c);
+ * `forget` drops the blocks over a range, or one block. Between hold and release. */
+void bbcpu_recomp_drop(uint64_t address, uint64_t size);
+void bbcpu_forget_range(uint64_t address, uint64_t size);
+void bbcpu_forget_block(BbBlock *block);
 /* JIT (jit_arm64.c, arm64 hosts): runs like bbcpu_run; 0 when unavailable (BB_JIT=0). */
 int bbcpu_jit_run(BbCpu *cpu, uint64_t stop);
 /* The guest TSC as virtual counter * num / den (arm64; interp.c). */

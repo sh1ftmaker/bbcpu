@@ -27,6 +27,18 @@ uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args);
  * rax, rdx and xmm0, xmm1 back. */
 void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][16], uint64_t out_gpr[2],
                      uint8_t out_xmm[2][16]);
+/* A call with every System V argument: also stack ones, and al for variadic functions. `fn` may
+ * be a host function (at most 8 vector arguments and 16 stack slots; not a variadic one). */
+typedef struct {
+    uint64_t gpr[6];       /* rdi rsi rdx rcx r8 r9 */
+    uint8_t xmm[8][16];
+    int vectors;           /* how many of xmm hold arguments (al) */
+    int stack_count;       /* arguments past the registers, in order, 8 bytes each */
+    const uint64_t *stack;
+    uint64_t rax, rdx;     /* out */
+    uint8_t xmm0[16], xmm1[16]; /* out */
+} BbCall;
+void bbcpu_call_sysv(uintptr_t fn, BbCall *call);
 /* Native versions of game functions (bloodborne-recomp's docs/RECOMPILATION.md): a call of guest `address` runs host
  * function `fn` (SysV arguments bridged, like a host import). Set before guest code runs. */
 void bbcpu_set_native(uint64_t address, const void *fn);
@@ -69,8 +81,13 @@ void bbcpu_watch_write(uintptr_t address, size_t size);
 void bbcpu_set_tls_displacement(uint32_t displacement);
 /* Whether address is guest code. */
 int bbcpu_is_guest(uintptr_t address);
-/* Decoded code over [address, address + size) is dropped (guest code patched at run time). */
+/* Decoded and translated code over [address, address + size) is dropped (guest code patched at run
+ * time), as are recompiled functions holding it. A thread inside such a block finishes that block. */
 void bbcpu_invalidate(uintptr_t address, size_t size);
+/* The same around the write itself: no thread decodes the code between the two calls, so none runs
+ * a half-written instruction. The caller writes the bytes in between; nothing else (no guest call). */
+void bbcpu_code_write_begin(void);
+void bbcpu_code_write_end(uintptr_t address, size_t size);
 
 /* int3 in guest code (hooks patched into the game): the handler gets the guest's registers as
  * the hardware would after the int3 (rip past it), may change them, and returns 1 if it handled
@@ -119,6 +136,8 @@ static inline int bbcpu_is_guest(uintptr_t address) { (void)address; return 0; }
 static inline void bbcpu_add_guest_code(uintptr_t start, size_t size) { (void)start; (void)size; }
 static inline void bbcpu_recomp_exclude(uint64_t address, size_t size) { (void)address; (void)size; }
 static inline void bbcpu_invalidate(uintptr_t address, size_t size) { (void)address; (void)size; }
+static inline void bbcpu_code_write_begin(void) {}
+static inline void bbcpu_code_write_end(uintptr_t address, size_t size) { (void)address; (void)size; }
 static inline uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     (void)fn; (void)count; (void)args; return 0;
 }
