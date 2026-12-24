@@ -147,6 +147,38 @@ static RcFn hooked_entry(uint64_t entry, uint64_t size, uint64_t hash, RcFn fn) 
     return NULL;
 }
 
+/* Guarded functions (bbcpu_set_guard; bloodborne-runtime's one lock per command buffer): the
+ * library calls its functions directly, so a guarded one gets a wrapper of its own that holds the
+ * guard while the function runs. Without it two threads wrote one command buffer at once again and
+ * loads ended in a broken packet every few starts. */
+#define GUARDED_MAX 512
+typedef struct { const struct BbGuard *guard; RcFn fn; } Guarded;
+static Guarded guarded[GUARDED_MAX];
+static int guarded_count;
+#define GUARDED(a, b, c) static void guarded_##a##b##c(BbCpu *cpu) { \
+    const Guarded *g = &guarded[(a) * 64 + (b) * 8 + (c)]; bbcpu_guarded_call(cpu, g->guard, g->fn); }
+#define GUARDED8(a, b) EIGHT_OF(GUARDED, a, b)
+#define EIGHT_OF(m, a, b) m(a, b, 0) m(a, b, 1) m(a, b, 2) m(a, b, 3) m(a, b, 4) m(a, b, 5) m(a, b, 6) m(a, b, 7)
+EIGHT(GUARDED8, 0) EIGHT(GUARDED8, 1) EIGHT(GUARDED8, 2) EIGHT(GUARDED8, 3)
+EIGHT(GUARDED8, 4) EIGHT(GUARDED8, 5) EIGHT(GUARDED8, 6) EIGHT(GUARDED8, 7)
+#define GUARDED_ONE(a, b, c) guarded_##a##b##c,
+#define GUARDED_NAMES(a, b) EIGHT_OF(GUARDED_ONE, a, b)
+static const RcFn guarded_fns[GUARDED_MAX] = {
+    EIGHT(GUARDED_NAMES, 0) EIGHT(GUARDED_NAMES, 1) EIGHT(GUARDED_NAMES, 2) EIGHT(GUARDED_NAMES, 3)
+    EIGHT(GUARDED_NAMES, 4) EIGHT(GUARDED_NAMES, 5) EIGHT(GUARDED_NAMES, 6) EIGHT(GUARDED_NAMES, 7)};
+
+/* `fn`, behind its guard if it has one; NULL: the translator runs it (a probe, two guards or no
+ * wrapper left), where every guard and probe runs. */
+static RcFn guarded_entry(uint64_t entry, RcFn fn) {
+    const struct BbGuard *guard;
+    if (guarded_count == GUARDED_MAX) return bbcpu_probe_at(entry) ? NULL : fn;
+    const int found = bbcpu_guard_take(entry, &guard);
+    if (found == 0) return fn;
+    if (found < 0) return NULL;
+    guarded[guarded_count] = (Guarded){guard, fn};
+    return guarded_fns[guarded_count++];
+}
+
 /* BB_RECOMP_THREADS / BB_RECOMP_NOT_THREADS=NAME,... (diagnostics): recompiled functions only on
  * the threads whose name contains one of the first, and none of the second (host thread names). */
 static int name_matches(const char *list, const char *name) {
@@ -554,7 +586,7 @@ void bbcpu_recomp_load(uint64_t image_base) {
     reserve(count);
     /* BB_RECOMP_OFF: these not; BB_RECOMP_ONLY: only these (bisecting). */
     const OffsetSet off = offset_set("BB_RECOMP_OFF"), only = offset_set("BB_RECOMP_ONLY");
-    size_t used = 0, changed = 0, kept = 0;
+    size_t used = 0, changed = 0, kept = 0, watched = 0;
     for (size_t i = 0; i < count; ++i) {
         if (in_set(&off, functions[i].offset) || (only.given && !in_set(&only, functions[i].offset))) continue;
         if (is_excluded(image_base + functions[i].offset, functions[i].size)) {
@@ -569,6 +601,11 @@ void bbcpu_recomp_load(uint64_t image_base) {
                 continue;
             }
         }
+        fn = guarded_entry(image_base + functions[i].offset, fn);
+        if (!fn) {
+            ++watched;
+            continue;
+        }
         add(image_base + functions[i].offset, fn);
         if (functions[i].direct && !no_direct()) *functions[i].direct = fn;
         ++used;
@@ -576,8 +613,9 @@ void bbcpu_recomp_load(uint64_t image_base) {
     recomp_used = used;
     library_functions = functions;
     library_count = count;
-    printf("Recompiled: %zu of %zu game functions replaced (%d with a hook at the entry), %zu changed by "
-           "patches, %zu rewritten live (%s)\n", used, count, hooked_count, changed, kept, path);
+    printf("Recompiled: %zu of %zu game functions replaced (%d with a hook at the entry, %d guarded), %zu changed "
+           "by patches, %zu rewritten live, %zu probed (%s)\n", used, count, hooked_count, guarded_count, changed, kept,
+           watched, path);
     pthread_t thread;
     if (used && pthread_create(&thread, NULL, report, NULL) == 0) pthread_detach(thread);
 }

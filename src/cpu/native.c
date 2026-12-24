@@ -30,13 +30,14 @@ const void *bbcpu_native_at(uint64_t address) {
 
 /* Probes and guards: like natives, a hash of addresses; the probe (or a guard's enter) runs and
  * the guest code continues. */
-typedef struct Probe {
+typedef struct BbGuard {
     uint64_t address;
     BbProbe fn;
     BbGuardEnter enter;
     BbGuardLeave leave;
     uint32_t tag;
-    struct Probe *next;
+    int taken; /* a guard its recompiled function takes itself (bbcpu_guard_take) */
+    struct BbGuard *next;
 } Probe;
 static Probe *probes[BUCKETS];
 int bbcpu_probe_count;
@@ -51,10 +52,12 @@ static void add_probe(Probe p) {
 }
 
 void bbcpu_set_probe(uint64_t address, BbProbe fn, uint32_t tag) {
+    if (bbcpu_recomp_count) bbcpu_invalidate((uintptr_t)address, 1); /* past bbcpu_recomp_load */
     add_probe((Probe){.address = address, .fn = fn, .tag = tag});
 }
 
 void bbcpu_set_guard(uint64_t address, BbGuardEnter enter, BbGuardLeave leave, uint32_t tag) {
+    if (bbcpu_recomp_count) bbcpu_invalidate((uintptr_t)address, 1); /* past bbcpu_recomp_load */
     add_probe((Probe){.address = address, .enter = enter, .leave = leave, .tag = tag});
 }
 
@@ -65,6 +68,19 @@ static const Probe *probe_at(uint64_t address) {
 }
 
 int bbcpu_probe_at(uint64_t address) { return probe_at(address) != NULL; }
+
+int bbcpu_guard_take(uint64_t address, const Probe **guard) {
+    Probe *only = NULL;
+    for (Probe *p = probes[bucket(address)]; p; p = p->next) {
+        if (p->address != address) continue;
+        if (only || p->fn) return -1;
+        only = p;
+    }
+    if (!only) return 0;
+    only->taken = 1;
+    *guard = only;
+    return 1;
+}
 
 /* Guarded calls in progress on this thread: their real return addresses. */
 enum { GUARD_DEPTH = 64 };
@@ -87,6 +103,7 @@ void bbcpu_run_probe(BbCpu *cpu) {
             p->fn(cpu->r, cpu->rip, p->tag);
             continue;
         }
+        if (p->taken && bbcpu_recomp_at(cpu->rip) && bbcpu_recomp_thread_ok()) continue; /* its wrapper's */
         if (guard_depth == GUARD_DEPTH) continue; /* too deep: this call runs unguarded */
         const uint64_t cookie = p->enter(cpu->r, p->tag);
         if (!cookie) continue;
@@ -94,6 +111,20 @@ void bbcpu_run_probe(BbCpu *cpu) {
         guard_frames[guard_depth++] = (GuardFrame){*slot, cookie, p->leave};
         *slot = BB_GUARD_RETURN;
     }
+}
+
+void bbcpu_guarded_call(BbCpu *cpu, const Probe *guard, RcFn fn) {
+    const int depth = guard_depth;
+    const uint64_t cookie = depth == GUARD_DEPTH ? 0 : guard->enter(cpu->r, guard->tag);
+    if (!cookie) {
+        fn(cpu);
+        return;
+    }
+    /* Among the thread's guards for bbcpu_guard_cookies; the return is this function's own. */
+    guard_frames[guard_depth++] = (GuardFrame){0, cookie, guard->leave};
+    fn(cpu); /* back once the guest's function returned, its tail calls included */
+    guard_depth = depth;
+    guard->leave(cookie);
 }
 
 void bbcpu_guard_return(BbCpu *cpu) {

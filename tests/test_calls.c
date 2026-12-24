@@ -159,6 +159,38 @@ static void *run_looper(void *unused) {
     return NULL;
 }
 
+/* Guards: each call takes its own once, whoever makes it, and holds it until the function returned. */
+static char guard_log[64];
+static uint64_t guard_enter(const uint64_t regs[16], uint32_t tag) {
+    assert(regs[4]); /* rsp: the caller's return address */
+    strncat(guard_log, (char[]){(char)tag, 0}, sizeof(guard_log) - strlen(guard_log) - 1);
+    return tag;
+}
+static void guard_leave(uint64_t cookie) {
+    uint64_t held[4];
+    const size_t others = bbcpu_guard_cookies(guard_leave, held, 4); /* the ones around it */
+    strncat(guard_log, (char[]){(char)(cookie + 32), (char)('0' + others), 0}, sizeof(guard_log) - strlen(guard_log) - 1);
+}
+static uint64_t no_guard(const uint64_t regs[16], uint32_t tag) { (void)regs; (void)tag; return 0; }
+static void check_guards(const char *what, uint64_t target_returns) {
+    static const struct { int name; uint64_t arg; const char *log; } calls[] = {
+        {TARGET, 0, "Tt0"},            /* from the host */
+        {CALLER, 10, NULL},            /* ten calls from translated code */
+        {TAIL_CALLER, 0, "CTt1c0"}};   /* a tail call: inside its caller's guard */
+    for (int round = 0; round < 3; ++round)
+        for (int i = 0; i < 3; ++i) {
+            char want[64] = "";
+            if (calls[i].log) strcpy(want, calls[i].log);
+            else for (int k = 0; k < 10; ++k) strcat(want, "Tt0");
+            guard_log[0] = 0;
+            const uint64_t got = call1(calls[i].name, calls[i].arg);
+            if (strcmp(guard_log, want) || got != (i == 1 ? 10 * target_returns : target_returns)) {
+                printf("%s, call %d: %d, guards %s, not %s\n", what, i, (int)got, guard_log, want);
+                abort();
+            }
+        }
+}
+
 /* A library with a version of `target` returning 7, called directly by its version of
  * `tail_caller` (tests/recomp_calls.c): rewritten code takes both back to the translator. */
 static void check_recomp(const char *library) {
@@ -172,8 +204,13 @@ static void check_recomp(const char *library) {
     }
     /* Translated above, before the library was there: forgotten, as a game loads it first. */
     bbcpu_invalidate((uintptr_t)guest, 1 << 12);
+    bbcpu_set_guard(at(TARGET), guard_enter, guard_leave, 'T');
+    bbcpu_set_guard(at(TAIL_CALLER), guard_enter, guard_leave, 'C');
+    check_guards("translated", 1);
+    bbcpu_invalidate((uintptr_t)guest, 1 << 12);
     setenv("BB_RECOMP_LIB", library, 1);
     bbcpu_recomp_load((uintptr_t)guest);
+    check_guards("recompiled", 7);
     assert(bbcpu_recomp_functions() == 2);
     for (int i = 0; i < 3; ++i) {
         const uint64_t sum = call1(CALLER, 10), tail = call1(TAIL_CALLER, 0);
@@ -185,7 +222,12 @@ static void check_recomp(const char *library) {
         assert(call1(CALLER, 10) == 20);
         assert(call1(TAIL_CALLER, 0) == 2);
     }
+    check_guards("rewritten", 2);
     write_code(at(TARGET), returns_1, sizeof(returns_1), 0);
+    check_guards("rewritten again", 1);
+    /* A guard set once the library runs: its function goes to the translator, where both are taken. */
+    bbcpu_set_guard(at(TAIL_CALLER), no_guard, guard_leave, 0);
+    check_guards("guarded late", 1);
     assert(call1(CALLER, 10) == 10 && call1(TAIL_CALLER, 0) == 1);
 }
 
@@ -260,7 +302,7 @@ int main(int argc, char **argv) {
     puts("ok: code rewritten while it runs");
 
     check_recomp(argv[2]);
-    puts("ok: recompiled functions rewritten");
+    puts("ok: recompiled functions guarded and rewritten");
 
     struct timespec from, to;
     enum { N = 1000000 };

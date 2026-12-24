@@ -50,7 +50,9 @@ void bbcpu_set_probe(uint64_t address, BbProbe fn, uint32_t tag);
 /* Guards: `enter` runs when guest code reaches `address` (a function's first instruction) and
  * returns a cookie; with a non-zero cookie, `leave(cookie)` runs when that call returns (its
  * return address is kept on a per-thread stack and the guest's slot holds BB_GUARD_RETURN until
- * then). Recompiled functions (BB_RECOMP_LIB) call each other directly: not guarded there. */
+ * then). A recompiled function (BB_RECOMP_LIB) is guarded too, whoever calls it. Set guards and
+ * probes before bbcpu_recomp_load: a function guarded later is left to the translator, as is one
+ * with a probe or with two guards. */
 typedef uint64_t (*BbGuardEnter)(const uint64_t regs[16], uint32_t tag);
 typedef void (*BbGuardLeave)(uint64_t cookie);
 void bbcpu_set_guard(uint64_t address, BbGuardEnter enter, BbGuardLeave leave, uint32_t tag);

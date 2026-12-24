@@ -61,6 +61,13 @@ void bbcpu_run_probe(BbCpu *cpu);
  * bbcpu_guard_return, which runs the guard's leave and continues at the real return address. */
 #define BB_GUARD_RETURN UINT64_C(0xbb6a7d0000000000)
 void bbcpu_guard_return(BbCpu *cpu);
+/* Recompiled functions call each other directly, past bbcpu_run_probe: recomp.c puts a wrapper
+ * around a guarded one. bbcpu_guard_take: 0 when nothing is set at `address`; 1 and the guard,
+ * which bbcpu_run_probe then leaves to the recompiled function while there is one; -1 when it is
+ * not a single guard. bbcpu_guarded_call: `fn` with that guard held. */
+struct BbGuard;
+int bbcpu_guard_take(uint64_t address, const struct BbGuard **guard);
+void bbcpu_guarded_call(BbCpu *cpu, const struct BbGuard *guard, void (*fn)(BbCpu *cpu));
 
 /* Recompiled game functions (recomp.c, src/recomp/rc.h): the one at `address`, or NULL. */
 typedef void (*RcFn)(BbCpu *cpu);
